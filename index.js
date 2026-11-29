@@ -14,44 +14,75 @@ app.get('/', (req, res) => {
   res.send('Music App Backend is Running!');
 });
 
+function isValidHttpUrl(value) {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 // Endpoint to get the direct audio stream URL
 app.get('/api/stream', (req, res) => {
-  const videoUrl = req.query.url;
+  const videoUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
 
   if (!videoUrl) {
     return res.status(400).json({ error: "Missing 'url' query parameter" });
   }
 
-  // -f bestaudio: forces highest quality audio
-  // -g: tells yt-dlp to just return the raw stream URL, not download the file
-  const yt = spawn('yt-dlp', ['-f', 'bestaudio', '-g', videoUrl]);
+  if (!isValidHttpUrl(videoUrl)) {
+    return res.status(400).json({ error: "Invalid 'url' query parameter" });
+  }
 
-  let audioUrl = '';
-  let errorOutput = '';
+  // -f bestaudio: selects best audio-only stream
+  // -g: prints the direct stream URL instead of downloading the file
+  const yt = spawn('yt-dlp', ['--no-playlist', '-f', 'bestaudio', '-g', videoUrl]);
 
-  // Capture the output URL
-  yt.stdout.on('data', (data) => {
-    audioUrl += data.toString();
+  let stdoutData = '';
+  let stderrData = '';
+  let responded = false;
+
+  const sendOnce = (statusCode, payload) => {
+    if (responded) return;
+    responded = true;
+    clearTimeout(timeoutId);
+    res.status(statusCode).json(payload);
+  };
+
+  const timeoutId = setTimeout(() => {
+    yt.kill('SIGKILL');
+    sendOnce(504, { error: 'Timed out while fetching audio stream' });
+  }, 25000);
+
+  yt.stdout.on('data', (chunk) => {
+    stdoutData += chunk.toString();
   });
 
-  // Capture any errors
-  yt.stderr.on('data', (data) => {
-    errorOutput += data.toString();
+  yt.stderr.on('data', (chunk) => {
+    stderrData += chunk.toString();
   });
 
-  // When yt-dlp finishes running
+  yt.on('error', (err) => {
+    console.error('Failed to start yt-dlp:', err.message);
+    sendOnce(500, { error: 'Failed to start stream extractor' });
+  });
+
   yt.on('close', (code) => {
-    if (code === 0) {
-      // Send the clean, playable stream URL back to Flutter
-      res.json({ streamUrl: audioUrl.trim() });
+    const streamUrl = stdoutData
+      .split('\n')
+      .map((line) => line.trim())
+      .find((line) => line.startsWith('http'));
+
+    if (code === 0 && streamUrl) {
+      sendOnce(200, { streamUrl });
     } else {
-      console.error("yt-dlp error:", errorOutput);
-      res.status(500).json({ error: "Failed to fetch audio stream" });
+      console.error('yt-dlp error:', stderrData || `Exited with code ${code}`);
+      sendOnce(500, { error: 'Failed to fetch audio stream' });
     }
   });
 });
 
-app.listen(PORT, () => {
-  console.log(`Server running on http://localhost:${PORT}`);
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`Server running on http://0.0.0.0:${PORT}`);
 });
-
